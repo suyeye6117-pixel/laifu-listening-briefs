@@ -1,0 +1,56 @@
+name: Generate Microsoft narration EP001
+on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/subject4-001-edge-tts.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  speech:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Generate audio from existing lesson
+        run: |
+          python -m pip install edge-tts==7.2.8
+          mkdir -p output
+          python - <<'PY'
+          from html.parser import HTMLParser
+          from pathlib import Path
+          import asyncio, edge_tts, re
+          class Lesson(HTMLParser):
+              active=False
+              blocks=[]
+              def handle_starttag(self, tag, attrs):
+                  if tag=='article' and dict(attrs).get('id')=='podcast-transcript':
+                      self.active=True
+              def handle_endtag(self, tag):
+                  if self.active and tag in ('div','p','h2','section'):
+                      self.blocks.append('\n')
+                  if self.active and tag=='article':
+                      self.active=False
+              def handle_data(self, data):
+                  if self.active:
+                      self.blocks.append(data)
+          p=Lesson()
+          p.feed(Path('episodes/subject4-001.html').read_text(encoding='utf-8'))
+          text='\n'.join(s.strip() for s in ''.join(p.blocks).splitlines() if s.strip())
+          assert text.count('解析：') == 25
+          text=re.sub(r'第(\d+)题 · (\S+题)',r'第\1题，\2。',text)
+          text=re.sub(r'(?m)^([A-D])、([^\n。！？]+)$',r'\1、\2。',text)
+          Path('output/subject4-001.txt').write_text(text,encoding='utf-8')
+          asyncio.run(edge_tts.Communicate(text,'zh-CN-XiaoxiaoNeural',rate='-5%').save('output/subject4-001.mp3'))
+          assert Path('output/subject4-001.mp3').stat().st_size > 100000
+          PY
+          ffprobe -v error -show_entries format=duration -of default=nw=1 output/subject4-001.mp3
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: subject4-001-microsoft
+          path: output/
+          if-no-files-found: error
+          retention-days: 7
