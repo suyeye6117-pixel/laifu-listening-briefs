@@ -1,0 +1,101 @@
+name: Azure Speech - EP001
+on:
+  workflow_dispatch:
+permissions:
+  contents: write
+concurrency:
+  group: azure-speech-ep001
+  cancel-in-progress: false
+jobs:
+  synthesize:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - name: Synthesize 25 questions via official Azure Speech
+        env:
+          SPEECH_KEY: ${{ secrets.AZURE_SPEECH_KEY }}
+          SPEECH_REGION: ${{ secrets.AZURE_SPEECH_REGION }}
+        run: |
+          python - <<'PY'
+          import html, os, re, subprocess, tempfile, urllib.request, urllib.error
+          from pathlib import Path
+          from html.parser import HTMLParser
+          key = os.environ.get('SPEECH_KEY', '').strip()
+          region = os.environ.get('SPEECH_REGION', '').strip().lower()
+          if not key or not re.fullmatch(r'[a-z0-9]+', region):
+              raise SystemExit('Configure AZURE_SPEECH_KEY and AZURE_SPEECH_REGION repository secrets first.')
+          page = Path('episodes/subject4-001.html')
+          source = page.read_text(encoding='utf-8')
+          article = re.search(r'<article id="podcast-transcript">([\s\S]*?)</article>', source)
+          if not article:
+              raise SystemExit('Transcript missing.')
+          sections = re.findall(r'<section\b[^>]*>([\s\S]*?)</section>', article.group(1))
+          if len(sections) != 25:
+              raise SystemExit('Expected 25 questions; refusing to replace audio.')
+          class Parser(HTMLParser):
+              def __init__(self):
+                  super().__init__()
+                  self.parts = []
+              def handle_endtag(self, tag):
+                  if tag in ('h2', 'p', 'div'):
+                      self.parts.append('\n')
+              def handle_data(self, data):
+                  self.parts.append(data)
+          units = []
+          for s in sections:
+              p = Parser()
+              p.feed(s)
+              lines = [x.strip() for x in ''.join(p.parts).splitlines() if x.strip()]
+              if not any(x.startswith('答案：') for x in lines) or not any(x.startswith('解析：') for x in lines):
+                  raise SystemExit('Missing answer or explanation.')
+              lines[0] = lines[0].replace(' · ', '，') + '。'
+              fragments = []
+              for line in lines:
+                  if line.startswith('答案：'):
+                      fragments.append('<break time="2200ms"/>')
+                  if not line.endswith(('。','？','！','?','!')):
+                      line += '。'
+                  fragments.append(html.escape(line) + '<break time="350ms"/>')
+              units.append(''.join(fragments) + '<break time="700ms"/>')
+          endpoint = 'https://' + region + '.tts.speech.microsoft.com/cognitiveservices/v1'
+          output = Path('audio/subject4-001-azure.mp3')
+          output.parent.mkdir(exist_ok=True)
+          with tempfile.TemporaryDirectory() as tmp:
+              chunks=[]
+              for start in range(0, len(units), 5):
+                  ssml = '<speak version="1.0" xmlns="http://www.w3.org/2001/10/synthesis" xml:lang="zh-CN"><voice name="zh-CN-XiaoxiaoNeural"><prosody rate="-5%">' + ''.join(units[start:start+5]) + '</prosody></voice></speak>'
+                  req = urllib.request.Request(endpoint, data=ssml.encode('utf-8'), headers={'Ocp-Apim-Subscription-Key':key,'Content-Type':'application/ssml+xml','X-Microsoft-OutputFormat':'audio-24khz-48kbitrate-mono-mp3','User-Agent':'MotifRevuePodcast'}, method='POST')
+                  try:
+                      with urllib.request.urlopen(req, timeout=120) as response:
+                          data=response.read()
+                  except urllib.error.HTTPError as e:
+                      raise SystemExit('Azure Speech HTTP error ' + str(e.code))
+                  if len(data) < 10000:
+                      raise SystemExit('Empty or incomplete audio chunk.')
+                  part = Path(tmp) / f'part-{start:02d}.mp3'
+                  part.write_bytes(data)
+                  chunks.append(part)
+              manifest = Path(tmp) / 'concat.txt'
+              manifest.write_text(''.join("file '" + str(p) + "'\n" for p in chunks))
+              subprocess.run(['ffmpeg','-v','error','-y','-f','concat','-safe','0','-i',str(manifest),'-c','copy',str(output)],check=True)
+          duration = float(subprocess.check_output(['ffprobe','-v','error','-show_entries','format=duration','-of','default=noprint_wrappers=1:nokey=1',str(output)],text=True))
+          if duration < 180 or output.stat().st_size < 100000:
+              raise SystemExit('Audio too short; refusing to publish.')
+          label = f'{int(duration)//60}分{int(duration)%60:02d}秒'
+          player = '<h2>原题精讲 · 单人讲课版</h2><p class="meta">Microsoft Azure 晓晓女声 · '+ label + ' · 25题</p><audio controls preload="metadata" src="/audio/subject4-001-azure.mp3"></audio><p><a href="/audio/subject4-001-azure.mp3">打开 MP3 音频</a></p>'
+          source, n = re.subn(r'(<div class="player"[^>]*>)[\s\S]*?(?=<button id="copy")', lambda m:m.group(1)+player, source, count=1)
+          if n != 1:
+              raise SystemExit('Player not found; refusing to publish.')
+          page.write_text(source, encoding='utf-8')
+          print('Verified audio duration:', label)
+          PY
+      - name: Commit verified MP3 and updated episode player
+        run: |
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add audio/subject4-001-azure.mp3 episodes/subject4-001.html
+          if ! git diff --cached --quiet; then
+            git commit -m "Publish EP001 Azure Xiaoxiao narration"
+            git push origin HEAD:main
+          fi
